@@ -1,7 +1,7 @@
 <div align="center">
   <img src="frontend/public/globex-logo.jpg" alt="GlobeX AI Logo" width="120" />
 
-  # 🌍 GlobeX AI
+  # 🌍 GlobeX
 
   **Discover Global Buyers From 203 Countries In A Single Platform**
 
@@ -13,7 +13,7 @@
 
 <br />
 
-GlobeX AI is an advanced, AI-powered B2B platform built for the **Hackverse 2026** hackathon. It empowers businesses to ditch multiple vendors and expensive subscriptions by providing comprehensive global trade data, uncovering new markets, and automating international outreach through specialized AI Agents.
+GlobeX is an advanced, AI-powered B2B platform built for the **Hackverse 2026** hackathon. It empowers businesses to ditch multiple vendors and expensive subscriptions by providing comprehensive global trade data, uncovering new markets, and automating international outreach through specialized AI Agents.
 
 ---
 
