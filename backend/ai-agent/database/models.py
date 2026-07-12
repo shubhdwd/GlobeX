@@ -81,6 +81,18 @@ class Message(Base):
     session: Session = relationship("Session", back_populates="messages")
 
 
+class PipelineRun(Base):
+    __tablename__ = "pipeline_runs"
+
+    id: str = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    session_id: str | None = Column(String(36), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=True)
+    status: str = Column(String(50), nullable=False, default="running")
+    result_json: str = Column(Text, nullable=False)
+    created_at: datetime = Column(DateTime, server_default=func.now())
+    updated_at: datetime = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+
 # ── Initialiser ─────────────────────────────────────────────────────────────
 async def init_db() -> None:
     """Create all tables if they don't exist."""

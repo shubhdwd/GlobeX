@@ -111,8 +111,24 @@ class RAGQueryRequest(BaseModel):
     k: int = 5
 
 
-# ── Agent Specific Request Schemas ───────────────────────────────────────────
+# ── Pipeline Request / Response Schemas ──────────────────────────────────────
 
+class PipelineRunRequest(BaseModel):
+    """Request to run the full export intelligence pipeline."""
+    query: str = Field(..., min_length=1, max_length=4000, description="Product/market query")
+    session_id: str | None = Field(None, description="Optional session for context")
+
+
+class PipelineStatusResponse(BaseModel):
+    run_id: str
+    status: str
+    agents_completed: int
+    errors: list[str]
+    has_report: bool
+    has_outreach: bool
+
+
+# Keep legacy schemas for backward compatibility
 class MarketResearchRequest(BaseModel):
     product: str
     target_regions: list[str] | None = None
@@ -132,6 +148,13 @@ class OutreachAgentRequest(BaseModel):
     custom_context: str | None = None
 
 
+# ── Pipeline Results Database Persistence ──
+from database.models import PipelineRun
+import json
+from schemas import PipelineResult
+
+
+
 # ── Chat Endpoints ───────────────────────────────────────────────────────────
 
 @router.post("/chat", response_model=ChatResponse, summary="Main agent chat endpoint")
@@ -140,17 +163,82 @@ async def chat(
     db: AsyncSession = Depends(get_db),
 ) -> ChatResponse:
     """
-    Send a message to GlobeX AI and receive a complete response.
-    The agent will:
-    - Classify intent
-    - Retrieve relevant RAG context
-    - Call tools if needed
-    - Return a structured, personalised response
+    Send a message to GlobeX AI.
+    Routes export-intelligence queries through the 9-agent pipeline;
+    simple conversational queries still use the original GlobeX agent.
     """
     session_id = request.session_id or str(uuid.uuid4())
     memory = MemoryManager(db)
 
     try:
+        # Detect if this is an export intelligence query
+        msg_lower = request.message.lower()
+        pipeline_keywords = [
+            "find buyers", "export", "market research", "lead",
+            "discover", "opportunities", "importers", "target market",
+            "expansion", "trade partners", "pipeline",
+        ]
+        is_pipeline_query = any(kw in msg_lower for kw in pipeline_keywords)
+
+        if is_pipeline_query:
+            # Route through the 9-agent pipeline
+            from agents.pipeline import ExportIntelligencePipeline
+
+            pipeline = ExportIntelligencePipeline()
+            session_ctx = None
+            try:
+                ctx_str = await memory.get_session_context_string(session_id)
+                if ctx_str and ctx_str != "No context stored yet.":
+                    session_ctx = {"raw": ctx_str}
+            except Exception:
+                pass
+
+            result = await pipeline.run(
+                user_query=request.message,
+                session_context=session_ctx,
+            )
+
+            # Cache the result for later retrieval in DB
+            run_record = PipelineRun(
+                id=result.run_id,
+                session_id=session_id,
+                status=result.status,
+                result_json=result.model_dump_json()
+            )
+            db.add(run_record)
+            await db.commit()
+
+            # Build a summary response for the chat interface
+            report = result.report
+            if report:
+                response_text = report.executive_summary
+                if report.ranked_leads:
+                    response_text += "\n\n**Top Leads:**\n"
+                    for rl in report.ranked_leads[:5]:
+                        response_text += f"- {rl.company_name} ({rl.country}) — Score: {rl.composite_score:.0f}/100\n"
+                if report.disclaimers:
+                    response_text += "\n\n" + "\n".join(f"⚠️ {d}" for d in report.disclaimers)
+            else:
+                response_text = f"Pipeline completed with status: {result.status}. "
+                if result.errors:
+                    response_text += f"Errors: {'; '.join(result.errors[:3])}"
+
+            # Persist the exchange in session memory
+            await memory.add_message(session_id, "user", request.message)
+            await memory.add_message(session_id, "assistant", response_text)
+
+            tools_used = [al.agent_name for al in result.agent_logs]
+
+            return ChatResponse(
+                session_id=session_id,
+                response=response_text,
+                intent="export_intelligence_pipeline",
+                tools_used=tools_used,
+                rag_used=False,
+                tool_results={"pipeline_run_id": result.run_id, "status": result.status},
+            )
+
+        # Fallback: original conversational agent for non-pipeline queries
         result = await globex_agent.chat(
             session_id=session_id,
             user_message=request.message,
@@ -309,150 +397,202 @@ async def rag_status() -> dict:
     }
 
 
-# ── Agent Specific Endpoints ──────────────────────────────────────────────────
+# ── Pipeline Endpoints ────────────────────────────────────────────────────────
 
-@router.post("/agents/market-research", summary="Agent Market Research")
-async def agent_market_research(request: MarketResearchRequest) -> dict:
-    """Analyze export markets for a product and return recommended countries."""
+@router.post("/pipeline/run", summary="Run export intelligence pipeline")
+async def run_pipeline(
+    request: PipelineRunRequest,
+    db: AsyncSession = Depends(get_db)
+) -> dict:
+    """
+    Run the full 9-agent export intelligence pipeline for a product query.
+    Returns the complete pipeline result including report and outreach drafts.
+    """
+    from agents.pipeline import ExportIntelligencePipeline
+
     try:
-        regions_str = f" in regions: {', '.join(request.target_regions)}" if request.target_regions else ""
-        prompt = f"""You are a market research AI agent. Analyze the global export potential of the product '{request.product}'{regions_str}.
-        Identify 3-5 high-potential country destinations.
-        Provide:
-        - demandScore (0 to 100)
-        - growthRate (percentage growth expected, e.g. "18%")
-        - competition (Low, Medium, or High)
-        - marketSize (estimated market size in USD, e.g. "$2.4B")
-        - trend (e.g. Growing, Accelerating, Stable)
-        - insights (specific reasons/tailwinds for this destination)
-        - countryCode (2-letter ISO code)
+        pipeline = ExportIntelligencePipeline()
+        result = await pipeline.run(
+            user_query=request.query,
+            session_context=None,
+        )
 
-        Return ONLY a JSON object (no markdown formatting, no backticks, no explainers):
-        {{
-          "product": "{request.product}",
-          "analyzedAt": "{datetime.now().isoformat()}",
-          "summary": "<overall concise market summary>",
-          "recommendedCountries": [
-            {{
-              "country": "<country name>",
-              "countryCode": "<2-letter code e.g. US>",
-              "demandScore": <integer>,
-              "growthRate": "<e.g. 18%>",
-              "competition": "<Low | Medium | High>",
-              "marketSize": "<e.g. $2.4B>",
-              "trend": "<e.g. Growing>",
-              "insights": "<insights>"
-            }}
-          ]
-        }}"""
+        # Cache the result in DB
+        run_record = PipelineRun(
+            id=result.run_id,
+            status=result.status,
+            result_json=result.model_dump_json()
+        )
+        db.add(run_record)
+        await db.commit()
+
+        return result.model_dump(mode="json")
+    except Exception as exc:
+        log.error("Pipeline execution failed", error=str(exc))
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.get("/pipeline/{run_id}/status", response_model=PipelineStatusResponse, summary="Pipeline run status")
+async def get_pipeline_status(run_id: str, db: AsyncSession = Depends(get_db)) -> PipelineStatusResponse:
+    """Get the status of a pipeline run."""
+    run_record = await db.get(PipelineRun, run_id)
+    if not run_record:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    
+    result = PipelineResult.model_validate_json(run_record.result_json)
+
+    return PipelineStatusResponse(
+        run_id=result.run_id,
+        status=result.status,
+        agents_completed=len(result.agent_logs),
+        errors=result.errors,
+        has_report=result.report is not None,
+        has_outreach=result.outreach is not None,
+    )
+
+
+@router.get("/pipeline/{run_id}/report", summary="Get pipeline report")
+async def get_pipeline_report(run_id: str, db: AsyncSession = Depends(get_db)) -> dict:
+    """Get the final intelligence report from a pipeline run."""
+    run_record = await db.get(PipelineRun, run_id)
+    if not run_record:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
         
-        response = await globex_agent._classifier_llm.ainvoke(prompt)
-        raw = response.content.strip()
-        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-        return json.loads(raw)
+    result = PipelineResult.model_validate_json(run_record.result_json)
+    if not result.report:
+        raise HTTPException(status_code=404, detail="No report generated for this run")
+
+    return result.report.model_dump(mode="json")
+
+
+@router.post("/pipeline/{run_id}/rerun/{agent_name}", summary="Re-run a single pipeline agent")
+async def rerun_pipeline_agent(run_id: str, agent_name: str, db: AsyncSession = Depends(get_db)) -> dict:
+    """Re-run a specific agent in the pipeline using cached intermediate results."""
+    run_record = await db.get(PipelineRun, run_id)
+    if not run_record:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+        
+    result = PipelineResult.model_validate_json(run_record.result_json)
+
+    valid_agents = [
+        "product_understanding", "market_intelligence", "country_scoring",
+        "lead_discovery", "lead_verification", "company_intelligence",
+        "lead_ranking", "report_generation", "outreach_content",
+    ]
+    if agent_name not in valid_agents:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid agent name. Valid agents: {', '.join(valid_agents)}",
+        )
+
+    # For now, return the cached result for that agent stage
+    stage_data = getattr(result, agent_name.replace("_generation", "").replace("_content", ""), None)
+    if stage_data is None:
+        raise HTTPException(status_code=404, detail=f"No cached data for agent '{agent_name}'")
+
+    return {"agent": agent_name, "status": "cached", "data": stage_data.model_dump(mode="json") if hasattr(stage_data, 'model_dump') else str(stage_data)}
+
+
+# ── Legacy Agent Endpoints (route through pipeline agents) ───────────────────
+
+@router.post("/agents/market-research", summary="Market Research (via pipeline agent)")
+async def agent_market_research(request: MarketResearchRequest) -> dict:
+    """Analyze export markets using the pipeline's Market Intelligence agent."""
+    try:
+        from agents.product_understanding import run_product_understanding
+        from agents.market_intelligence import run_market_intelligence
+
+        product = await run_product_understanding(user_query=request.product)
+        result = await run_market_intelligence(product_profile=product)
+        return result.model_dump(mode="json")
     except Exception as exc:
         log.error("Market research agent failed", error=str(exc))
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-@router.post("/agents/lead-scoring", summary="Agent Lead Scoring")
+@router.post("/agents/lead-scoring", summary="Lead Scoring (via pipeline agent)")
 async def agent_lead_scoring(request: LeadScoringAgentRequest) -> dict:
-    """Score a lead based on buyer and product details using Groq."""
+    """Score a lead using the pipeline's Lead Ranking agent."""
     try:
+        from schemas import EnrichedLead, FieldWithConfidence
         buyer = request.buyer
-        product = request.product
-        
-        prompt = f"""You are an AI lead scoring agent. Evaluate the fit of this global buyer for importing our product.
-        
-        Buyer Details:
-        - Company Name: {buyer.get('companyName')}
-        - Country: {buyer.get('country')}
-        - Industry: {buyer.get('industry')}
-        - Import Volume: {buyer.get('importVolume')}
-        - Verified Status: {buyer.get('isVerified')}
-        - Annual Revenue: {buyer.get('annualRevenue')}
-        - Employee Count: {buyer.get('employeeCount')}
-        - Email Available: {bool(buyer.get('email'))}
-        - Website Available: {bool(buyer.get('website'))}
-        
-        Product Details:
-        {json.dumps(product) if product else 'General Indian export goods'}
-        
-        Analyze factors such as:
-        1. Industry alignment
-        2. Importer import volume (Higher volume = positive)
-        3. Verification and contact status
-        4. Target market compatibility
-        
-        Calculate a final leadScore between 0 and 100.
-        Provide a list of key positive/negative factors with impact and weight.
-        Provide a concise reasoning.
-        
-        Return ONLY a JSON object (no markdown):
-        {{
-          "score": <integer 0-100>,
-          "confidence": <float 0.0-1.0>,
-          "factors": [
-            {{
-              "factor": "<factor name>",
-              "impact": "<positive | negative | neutral>",
-              "weight": <integer weight contribution>
-            }}
-          ],
-          "reasoning": "<concise summary of score reasoning>"
-        }}"""
-        
-        response = await globex_agent._classifier_llm.ainvoke(prompt)
-        raw = response.content.strip()
-        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-        return json.loads(raw)
+
+        # Build a minimal EnrichedLead from the request
+        lead = EnrichedLead(
+            discovery_id=str(uuid.uuid4()),
+            company_name=buyer.get("companyName", "Unknown"),
+            company_name_normalized=buyer.get("companyName", "unknown").lower(),
+            country=buyer.get("country", "Unknown"),
+            website=FieldWithConfidence(
+                value=buyer.get("website"),
+                confidence=0.8 if buyer.get("website") else 0.0,
+                source="user_input",
+            ),
+            email=FieldWithConfidence(
+                value=buyer.get("email"),
+                confidence=0.8 if buyer.get("email") else 0.0,
+                source="user_input",
+            ),
+            industry=buyer.get("industry"),
+            import_volume=float(buyer.get("importVolume", 0)) if buyer.get("importVolume") else None,
+        )
+
+        from agents.lead_ranking import run_lead_ranking
+        result = await run_lead_ranking(enriched_leads=[lead])
+        if result.ranked_leads:
+            ranked = result.ranked_leads[0]
+            return ranked.model_dump(mode="json")
+        return {"score": 0, "error": "Could not score lead"}
     except Exception as exc:
         log.error("Lead scoring agent failed", error=str(exc))
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-@router.post("/agents/outreach", summary="Agent Outreach Email Generator")
+@router.post("/agents/outreach", summary="Outreach Email (via pipeline agent)")
 async def agent_outreach(request: OutreachAgentRequest) -> dict:
-    """Generate a highly personalized outreach email to a global buyer using Groq."""
+    """Generate outreach email using the pipeline's Outreach Content agent."""
     try:
+        from schemas import ProductProfile, RankedLead, FieldWithConfidence
+
         buyer = request.buyer
         sender = request.sender
-        
-        prompt = f"""You are an expert international trade and B2B outreach consultant.
-        Write a {request.tone} B2B outreach email in {request.language} from the Indian exporter to the global buyer.
-        
-        Exporter Details (Sender):
-        - Name: {sender.get('name')}
-        - Company: {sender.get('companyName')}
-        - Industry: {sender.get('industry')}
-        
-        Buyer Details (Recipient):
-        - Company: {buyer.get('companyName')}
-        - Country: {buyer.get('country')}
-        - Industry: {buyer.get('industry')}
-        - Import Volume: {buyer.get('importVolume')}
-        
-        {f'Additional Custom Context: {request.custom_context}' if request.custom_context else ''}
-        
-        The email should:
-        1. Be written with a polite, professional {request.tone} tone.
-        2. Introduce the exporter, their product range, and standard certifications (e.g. ISO, GMP).
-        3. Explain why this partnership makes sense for the buyer.
-        4. End with a clear call-to-action (e.g., brief Zoom call, product catalogue).
-        5. Be concise (under 200 words).
-        
-        Return ONLY a JSON object (no markdown):
-        {{
-          "subject": "<Compelling, high-open-rate subject line>",
-          "content": "<Full email body with placeholders like [Phone] or [Email] for contact info>",
-          "model": "{settings.groq_model}",
-          "prompt": "<concise description of prompt configuration>"
-        }}"""
-        
-        response = await globex_agent._classifier_llm.ainvoke(prompt)
-        raw = response.content.strip()
-        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-        return json.loads(raw)
+
+        product = ProductProfile(
+            product_name=sender.get("industry", "Indian export goods"),
+            category=sender.get("industry", "general"),
+        )
+
+        lead = RankedLead(
+            rank=1,
+            discovery_id=str(uuid.uuid4()),
+            company_name=buyer.get("companyName", "Unknown"),
+            company_name_normalized=buyer.get("companyName", "unknown").lower(),
+            country=buyer.get("country", "Unknown"),
+            website=FieldWithConfidence(
+                value=buyer.get("website"),
+                confidence=0.8 if buyer.get("website") else 0.0,
+                source="user_input",
+            ),
+            industry=buyer.get("industry"),
+            composite_score=50.0,
+            overall_confidence=0.5,
+        )
+
+        from agents.outreach_content import run_outreach_content
+        result = await run_outreach_content(
+            top_leads=[lead],
+            product_profile=product,
+            max_drafts=1,
+        )
+        if result.drafts:
+            draft = result.drafts[0]
+            return {
+                "subject": draft.subject,
+                "content": draft.body,
+                "model": settings.groq_model,
+                "prompt": "Generated via pipeline outreach agent",
+            }
+        return {"error": "Could not generate outreach"}
     except Exception as exc:
         log.error("Outreach agent failed", error=str(exc))
         raise HTTPException(status_code=500, detail=str(exc))

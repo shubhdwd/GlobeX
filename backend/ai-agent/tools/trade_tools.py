@@ -131,7 +131,9 @@ Respond ONLY with a valid JSON object (no markdown backticks, no explanation):
     raw = re.sub(r"```(?:json)?|```", "", raw).strip()
 
     result = json.loads(raw)
-    log.info("HS code found", hs_code=result.get("hs_code"))
+    result["_source_type"] = "ai_estimated"
+    result["_disclaimer"] = "HS code is AI-estimated from LLM knowledge. Verify with customs authorities."
+    log.info("HS code found", hs_code=result.get("hs_code"), source_type="ai_estimated")
     return result
 
 
@@ -194,7 +196,9 @@ Respond ONLY with a valid JSON object (no markdown):
     raw = re.sub(r"```(?:json)?|```", "", raw).strip()
 
     result = json.loads(raw)
-    log.info("Duty calculated", total_duty_pct=result.get("total_duty_pct"))
+    result["_source_type"] = "ai_estimated"
+    result["_disclaimer"] = "Duty rates are AI-estimated. Actual rates depend on classification and applicable FTAs."
+    log.info("Duty calculated", total_duty_pct=result.get("total_duty_pct"), source_type="ai_estimated")
     return result
 
 
@@ -243,7 +247,9 @@ Respond ONLY with a valid JSON object (no markdown):
     raw = re.sub(r"```(?:json)?|```", "", raw).strip()
 
     result = json.loads(raw)
-    log.info("Country rules retrieved", country=country)
+    result["_source_type"] = "ai_estimated"
+    result["_disclaimer"] = "Country rules are AI-estimated. Verify with official trade authorities."
+    log.info("Country rules retrieved", country=country, source_type="ai_estimated")
     return result
 
 

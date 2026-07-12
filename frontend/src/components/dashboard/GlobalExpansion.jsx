@@ -74,36 +74,38 @@ export default function GlobalExpansion() {
       const productName = prod === 'Coffee' ? 'Decaffeinated Coffee' : 'Cane Sugar and Jaggery';
       const promptText = `Generate an expansion strategy for Indian ${productName} exporters targeting ${region}.`;
       
-      const res = await fetch('/api/v1/chat', {
+      const res = await fetch('/api/v1/pipeline/run', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ message: promptText })
+        body: JSON.stringify({ query: promptText })
       });
 
       const json = await res.json();
       clearInterval(interval);
 
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Failed to analyze markets');
+      // Support both wrapped standard responses and direct json return
+      const responseData = json.data || json;
+
+      if (!res.ok) {
+        throw new Error(responseData.message || 'Failed to analyze markets');
       }
 
-      const toolResults = json.data?.tool_results || {};
-      const markets = toolResults.expansion_analysis?.top_markets || [];
+      const scoredCountries = responseData.country_scoring?.scored_countries || [];
 
-      if (markets.length > 0) {
-        const formatted = markets.map((opp, idx) => ({
-          id: opp.id || `opp-ai-${idx}`,
-          country: opp.country || region,
-          countryCode: opp.countryCode || 'DE',
-          demandScore: opp.demandScore || 90,
-          growthRate: opp.growthRate || '+15%',
-          competition: opp.competition || 'Medium',
-          marketSize: opp.marketSize || '$1.2B',
-          trend: opp.trend || 'Growing',
-          insights: opp.insights || `Strong demand for ${productName} exports from India.`
+      if (scoredCountries.length > 0) {
+        const formatted = scoredCountries.map((opp, idx) => ({
+          id: `opp-ai-${idx}`,
+          country: opp.country_name || region,
+          countryCode: opp.countryCode || 'DE', // Fallback, could be dynamically mapped
+          demandScore: opp.overall_score || 90,
+          growthRate: opp.factors?.['market_growth'] ? `+${(opp.factors['market_growth'] * 10).toFixed(1)}%` : '+15%',
+          competition: opp.factors?.['competition_level'] < 5 ? 'Low' : 'Medium',
+          marketSize: 'N/A',
+          trend: 'Growing',
+          insights: opp.rationale || `Strong demand for ${productName} exports from India.`
         }));
         setOpportunities(formatted);
       } else {
@@ -178,21 +180,32 @@ export default function GlobalExpansion() {
       const targetCountry = opportunities[0]?.country || 'Germany';
       const promptText = `Create a step-by-step export execution plan for Indian ${productName} exports to ${targetCountry}.`;
       
-      const res = await fetch('/api/v1/chat', {
+      const res = await fetch('/api/v1/pipeline/run', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ message: promptText })
+        body: JSON.stringify({ query: promptText })
       });
 
       const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Failed to generate execution plan');
+      
+      const responseData = json.data || json;
+
+      if (!res.ok) {
+        throw new Error(responseData.message || 'Failed to generate execution plan');
       }
 
-      setExecutionPlan(json.data?.response || 'Failed to retrieve AI execution plan.');
+      const report = responseData.report?.executive_summary || '';
+      const outreach = responseData.outreach?.email_drafts?.[0]?.body || '';
+      
+      let finalPlan = report;
+      if (outreach) {
+        finalPlan += `\n\n### Sample Outreach Draft\n\n${outreach}`;
+      }
+
+      setExecutionPlan(finalPlan || 'Failed to retrieve AI execution plan.');
     } catch (err) {
       setExecutionPlan(`Error: ${err.message}`);
     } finally {

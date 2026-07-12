@@ -65,6 +65,18 @@ class Settings(BaseSettings):
     # ── Logging ─────────────────────────────────────────────────────────────
     log_level: str = Field("INFO", alias="LOG_LEVEL")
 
+    # ── Pipeline Settings ──────────────────────────────────────────────────
+    pipeline_max_leads: int = Field(20, alias="PIPELINE_MAX_LEADS")
+    pipeline_top_countries: int = Field(10, alias="PIPELINE_TOP_COUNTRIES")
+    pipeline_top_leads_for_outreach: int = Field(5, alias="PIPELINE_TOP_LEADS_FOR_OUTREACH")
+    retry_max_attempts: int = Field(3, alias="RETRY_MAX_ATTEMPTS")
+    retry_base_delay: float = Field(1.0, alias="RETRY_BASE_DELAY")
+    internal_api_url: str = Field(
+        "http://localhost:3001/internal/tradedata",
+        alias="INTERNAL_API_URL",
+    )
+    verification_timeout: float = Field(5.0, alias="VERIFICATION_TIMEOUT")
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
