@@ -27,7 +27,7 @@ GlobeX is an advanced, AI-powered B2B platform built for the **Hackverse 2026** 
 
 ---
 
-## 🛠️ Tech Stack
+## 🛠️ Tech Stack of GlobeX
 
 ### Frontend
 - **Framework:** React 19 + Vite
